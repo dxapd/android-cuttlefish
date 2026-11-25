@@ -55,6 +55,7 @@
 #include "cuttlefish/host/commands/assemble_cvd/android_build/android_build.h"
 #include "cuttlefish/host/commands/assemble_cvd/android_build/android_builds.h"
 #include "cuttlefish/host/commands/assemble_cvd/android_build/find_builds.h"
+#include "cuttlefish/host/commands/assemble_cvd/ap_network_changed.h"
 #include "cuttlefish/host/commands/assemble_cvd/assemble_cvd_flags.h"
 #include "cuttlefish/host/commands/assemble_cvd/clean.h"
 #include "cuttlefish/host/commands/assemble_cvd/create_dynamic_disk_files.h"
@@ -467,6 +468,16 @@ Result<const CuttlefishConfig*> InitFilesystemAndCreateConfig(
     std::set<std::string> preserving =
         CF_EXPECT(PreservingOnResume(creating_os_disk, modem_simulator_count),
                   "Error in Preserving set calculation.");
+    // Release-branch, AOSP, and older OpenWRT images apply WAN boot arguments
+    // on first boot only and persist them in ap_overlay.img. Reset the overlay
+    // when AP network arguments changed since the previous launch, except on
+    // snapshot restore which requires the exact disks from the snapshot.
+    if (snapshot_path.empty() && preserving.contains("ap_overlay.img") &&
+        ApNetworkChanged(GetConfigFilePath(config), config)) {
+      LOG(INFO) << "Wi-Fi access point network settings changed since the last "
+                   "launch; resetting ap_overlay.img.";
+      preserving.erase("ap_overlay.img");
+    }
     auto instance_dirs = config.instance_dirs();
     auto environment_dirs = config.environment_dirs();
     std::vector<std::string> clean_dirs;

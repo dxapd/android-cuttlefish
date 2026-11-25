@@ -22,6 +22,29 @@ cf_cc_library(
     ],
 )
 
+cf_cc_library(
+    name = "ap_network_changed",
+    srcs = ["ap_network_changed.cc"],
+    hdrs = ["ap_network_changed.h"],
+    deps = [
+        "//cuttlefish/files:file_exists",
+        "//cuttlefish/host/libs/config:ap_boot_flow",
+        "//cuttlefish/host/libs/config:cuttlefish_config",
+        "//cuttlefish/host/libs/config:openwrt_args",
+    ],
+)
+
+cf_cc_test(
+    name = "ap_network_changed_test",
+    srcs = ["ap_network_changed_test.cc"],
+    deps = [
+        "//cuttlefish/host/commands/assemble_cvd:ap_network_changed",
+        "//cuttlefish/host/libs/config:ap_boot_flow",
+        "//cuttlefish/host/libs/config:cuttlefish_config",
+        "@android_system_libbase//:file_logging",
+    ],
+)
+
 cf_cc_binary(
     name = "assemble_cvd",
     srcs = ["assemble_cvd.cc"],
@@ -52,6 +75,7 @@ cf_cc_binary(
         "//cuttlefish/files:is_directory_empty",
         "//cuttlefish/files:recursively_remove_directory",
         "//cuttlefish/flag_parser",
+        "//cuttlefish/host/commands/assemble_cvd:ap_network_changed",
         "//cuttlefish/host/commands/assemble_cvd:assemble_cvd_flags",
         "//cuttlefish/host/commands/assemble_cvd:clean",
         "//cuttlefish/host/commands/assemble_cvd:create_dynamic_disk_files",
