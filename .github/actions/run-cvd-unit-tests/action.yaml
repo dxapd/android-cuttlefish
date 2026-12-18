@@ -22,6 +22,7 @@ runs:
         git \
         libaom-dev \
         libcap-dev \
+        libcap2-bin \
         libcurl4-openssl-dev \
         libgbm-dev \
         liblzma-dev \
@@ -30,6 +31,7 @@ runs:
         libvpx-dev \
         libwayland-dev \
         protobuf-compiler \
+        uidmap \
         xxd
       wget http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_amd64.deb
       echo "d2597b5aec92a930cf549e1b429ad892595813e72ec7814685ea146a9fb715e5  libtinfo5_6.3-2_amd64.deb" | sha256sum -c -
@@ -44,6 +46,17 @@ runs:
       # namespaces.
       if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      fi
+      user="$(id -un)"
+      if ! grep -Eq "^(${user}|$(id -u)):" /etc/subuid 2>/dev/null; then
+        start="$(awk -F: 'NF==3 && $2+$3>m {m=$2+$3} END {print m ? m : 100000}' /etc/subuid 2>/dev/null || true)"
+        start="${start:-100000}"
+        sudo usermod --add-subuids "${start}-$((start + 65535))" "${user}"
+      fi
+      if ! grep -Eq "^(${user}|$(id -u)):" /etc/subgid 2>/dev/null; then
+        start="$(awk -F: 'NF==3 && $2+$3>m {m=$2+$3} END {print m ? m : 100000}' /etc/subgid 2>/dev/null || true)"
+        start="${start:-100000}"
+        sudo usermod --add-subgids "${start}-$((start + 65535))" "${user}"
       fi
     shell: bash
   - name: Vendor git dependencies

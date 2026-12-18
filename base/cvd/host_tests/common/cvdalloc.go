@@ -31,7 +31,11 @@ import (
 	"github.com/bazelbuild/rules_go/go/runfiles"
 )
 
-const cvdallocRunDir = "/var/tmp/cvd"
+const (
+	cvdallocRunDir    = "/var/tmp/cvd"
+	stagedCvdallocBin = "/run/cvdalloc"
+	cvdallocFileCaps  = "cap_net_admin,cap_net_bind_service,cap_net_raw=+ep"
+)
 
 const (
 	cvdallocReadyTimeout    = 30 * time.Second
@@ -63,11 +67,24 @@ func NewCvdalloc(t *testing.T, s *Sandbox) *Cvdalloc {
 	log.Printf("cvdalloc binary under test: %s", bin)
 
 	// Prepare a tmpfs for the rundir.
-	if _, err := s.Run("sh", "-c", fmt.Sprintf("mkdir -p %s && mount -t tmpfs tmpfs %s", cvdallocRunDir, cvdallocRunDir)); err != nil {
+	if _, err := s.Run("sh", "-c", fmt.Sprintf("mkdir -p %s && mount -t tmpfs tmpfs %s && chmod 1777 %s", cvdallocRunDir, cvdallocRunDir, cvdallocRunDir)); err != nil {
 		t.Fatalf("failed to prepare cvdalloc run dir %q: %v", cvdallocRunDir, err)
 	}
 
+	if s.nonRoot {
+		bin = stageCvdallocWithCaps(t, s, bin)
+	}
+
 	return &Cvdalloc{sandbox: s, bin: bin}
+}
+
+func stageCvdallocWithCaps(t *testing.T, s *Sandbox, src string) string {
+	t.Helper()
+	const script = `set -e; cp "$1" "$2"; chown 0:0 "$2"; chmod 0755 "$2"; setcap "$3" "$2"`
+	if _, err := s.Run("sh", "-c", script, "sh", src, stagedCvdallocBin, cvdallocFileCaps); err != nil {
+		t.Fatalf("failed to stage cvdalloc with file capabilities: %v", err)
+	}
+	return stagedCvdallocBin
 }
 
 func resolveCvdallocBin() (string, error) {
@@ -124,7 +141,11 @@ func (c *Cvdalloc) StartInstance(id int) (*Instance, error) {
 
 	// ExtraFiles[0] becomes fd 3 in the child. nsenter preserves it across the
 	// setns/exec into the sandbox, so cvdalloc sees the socket at --socket=3.
-	args := c.sandbox.nsenterArgs(c.bin, fmt.Sprintf("--id=%d", id), "--socket=3")
+	nsenter := c.sandbox.nsenterArgs
+	if c.sandbox.nonRoot {
+		nsenter = c.sandbox.nsenterUserArgs
+	}
+	args := nsenter(c.bin, fmt.Sprintf("--id=%d", id), "--socket=3")
 	cmd := exec.CommandContext(c.sandbox.ctx, args[0], args[1:]...)
 	cmd.ExtraFiles = []*os.File{theirEnd}
 	var stdout, stderr bytes.Buffer

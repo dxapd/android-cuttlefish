@@ -43,12 +43,20 @@ type Sandbox struct {
 	keeperStderr *bytes.Buffer
 	keeperDone   chan struct{}
 	keeperErr    error
+	nonRoot      bool
 }
 
-const RequireSandboxEnv = "HOST_TESTS_REQUIRE_SANDBOX"
+const (
+	RequireSandboxEnv = "HOST_TESTS_REQUIRE_SANDBOX"
+	NonRootEnv        = "HOST_TESTS_NONROOT"
+
+	sandboxUserID  = 1000
+	sandboxGroupID = 1000
+)
 
 func NewSandbox(t *testing.T) *Sandbox {
-	if err := checkPrereqs(); err != nil {
+	nonRoot := os.Getenv(NonRootEnv) == "1"
+	if err := checkPrereqs(nonRoot); err != nil {
 		if os.Getenv(RequireSandboxEnv) == "1" {
 			t.Fatalf("sandbox prerequisites not met and %s=1: %v", RequireSandboxEnv, err)
 		}
@@ -59,12 +67,17 @@ func NewSandbox(t *testing.T) *Sandbox {
 	}
 
 	ctx := t.Context()
-	s := &Sandbox{ctx: ctx, tempdir: t.TempDir(), keeperDone: make(chan struct{})}
+	s := &Sandbox{ctx: ctx, tempdir: t.TempDir(), keeperDone: make(chan struct{}), nonRoot: nonRoot}
 	t.Cleanup(s.Close)
 
 	// spawn the process that will keep the sandbox alive.
 	// we use a PID namespace to ensure everything is torn down.
-	cmd := exec.CommandContext(ctx, "unshare", "--user", "--map-root-user", "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc", "sleep", "infinity")
+	unshareArgs := []string{"--user"}
+	if !nonRoot {
+		unshareArgs = append(unshareArgs, "--map-root-user")
+	}
+	unshareArgs = append(unshareArgs, "--net", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc", "sleep", "infinity")
+	cmd := exec.CommandContext(ctx, "unshare", unshareArgs...)
 	s.keeperStderr = &bytes.Buffer{}
 	cmd.Stderr = s.keeperStderr
 	if err := cmd.Start(); err != nil {
@@ -93,14 +106,15 @@ func NewSandbox(t *testing.T) *Sandbox {
 	return s
 }
 
-func checkPrereqs() error {
-	if err := checkNamespacePrereqs(); err != nil {
+func checkPrereqs(nonRoot bool) error {
+	ensurePath()
+	if err := checkNamespacePrereqs(nonRoot); err != nil {
 		return err
 	}
 	return checkNetworkPrereqs()
 }
 
-func checkNamespacePrereqs() error {
+func checkNamespacePrereqs(nonRoot bool) error {
 	if b, err := os.ReadFile("/proc/sys/kernel/unprivileged_userns_clone"); err == nil {
 		if strings.TrimSpace(string(b)) == "0" {
 			return errors.New("unprivileged user namespaces are disabled (unprivileged_userns_clone=0)")
@@ -112,12 +126,59 @@ func checkNamespacePrereqs() error {
 				"(apparmor_restrict_unprivileged_userns=1); set it to 0 to run these tests")
 		}
 	}
-	for _, bin := range []string{"unshare", "nsenter", "sleep"} {
+	bins := []string{"unshare", "nsenter", "sleep"}
+	if nonRoot {
+		bins = append(bins, "newuidmap", "newgidmap", "setcap", "id")
+	}
+	for _, bin := range bins {
 		if _, err := exec.LookPath(bin); err != nil {
 			return fmt.Errorf("required binary %q not found on PATH: %w", bin, err)
 		}
 	}
+	if nonRoot {
+		if _, _, err := readSubIDs(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func readSubIDs() (int, int, error) {
+	out, err := exec.Command("id", "-un").Output()
+	if err != nil {
+		return 0, 0, fmt.Errorf("resolving current username: %w", err)
+	}
+	username := strings.TrimSpace(string(out))
+	uid := os.Getuid()
+	subUID, err := readSubIDStart("/etc/subuid", username, uid)
+	if err != nil {
+		return 0, 0, err
+	}
+	subGID, err := readSubIDStart("/etc/subgid", username, uid)
+	if err != nil {
+		return 0, 0, err
+	}
+	return subUID, subGID, nil
+}
+
+func readSubIDStart(path, username string, id int) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("reading %s: %w", path, err)
+	}
+	idStr := strconv.Itoa(id)
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ":")
+		if len(fields) != 3 || (fields[0] != username && fields[0] != idStr) {
+			continue
+		}
+		start, err1 := strconv.Atoi(fields[1])
+		count, err2 := strconv.Atoi(fields[2])
+		if err1 == nil && err2 == nil && count >= 1 {
+			return start, nil
+		}
+	}
+	return 0, fmt.Errorf("no subordinate ID range for %q (%d) in %s", username, id, path)
 }
 
 func (s *Sandbox) waitReady() error {
@@ -137,8 +198,14 @@ func (s *Sandbox) waitReady() error {
 				continue
 			}
 			s.pid = pid
+			if s.nonRoot {
+				if err := s.mapSandboxIDs(); err != nil {
+					return err
+				}
+			}
 		}
-		c := exec.CommandContext(s.ctx, "nsenter", "-t", strconv.Itoa(s.pid), "-U", "-n", "-m", "-p", "--preserve-credentials", "--", "true")
+		args := s.nsenterArgs("true")
+		c := exec.CommandContext(s.ctx, args[0], args[1:]...)
 		if err := c.Run(); err == nil {
 			return nil
 		} else {
@@ -211,8 +278,40 @@ func ppidFromStatus(status []byte) int {
 	return -1
 }
 
+func (s *Sandbox) mapSandboxIDs() error {
+	subUID, subGID, err := readSubIDs()
+	if err != nil {
+		return err
+	}
+	pid := strconv.Itoa(s.pid)
+	userID := strconv.Itoa(sandboxUserID)
+	groupID := strconv.Itoa(sandboxGroupID)
+	maps := [][]string{
+		{"newuidmap", pid, "0", strconv.Itoa(subUID), "1", userID, strconv.Itoa(os.Getuid()), "1"},
+		{"newgidmap", pid, "0", strconv.Itoa(subGID), "1", groupID, strconv.Itoa(os.Getgid()), "1"},
+	}
+	for _, m := range maps {
+		if out, err := exec.CommandContext(s.ctx, m[0], m[1:]...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s failed: %w (%s)", m[0], err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
 func (s *Sandbox) nsenterArgs(extra ...string) []string {
-	base := []string{"nsenter", "-t", strconv.Itoa(s.pid), "-U", "-n", "-m", "-p", "--preserve-credentials", "--"}
+	base := []string{"nsenter", "-t", strconv.Itoa(s.pid), "-U", "-n", "-m", "-p"}
+	if !s.nonRoot {
+		base = append(base, "--preserve-credentials")
+	}
+	base = append(base, "--")
+	return append(base, extra...)
+}
+
+func (s *Sandbox) nsenterUserArgs(extra ...string) []string {
+	base := []string{
+		"nsenter", "-t", strconv.Itoa(s.pid), "-U", "-n", "-m", "-p",
+		"-S", strconv.Itoa(sandboxUserID), "-G", strconv.Itoa(sandboxGroupID), "--",
+	}
 	return append(base, extra...)
 }
 
